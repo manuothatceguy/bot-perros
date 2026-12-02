@@ -71,15 +71,19 @@ def parse_date(date_str: str) -> date:
 def format_qty(value: float, unit: str | None = None) -> str:
     """Format medication quantities cleanly (fractions for pills, decimals otherwise)."""
     rounded = round(float(value), 4)
-    if abs(rounded - round(rounded)) < 1e-9:
-        return str(int(round(rounded)))
+    if abs(rounded) < 1e-9:
+        return "0"
+    sign = "-" if rounded < 0 else ""
+    mag = abs(rounded)
+    if abs(mag - round(mag)) < 1e-9:
+        return f"{sign}{int(round(mag))}"
     if unit == "pills":
-        whole = int(math.floor(rounded + 1e-9))
-        frac = rounded - whole
+        whole = int(math.floor(mag + 1e-9))
+        frac = mag - whole
         for target, label in PILL_FRACTIONS:
             if abs(frac - target) < 5e-4:
-                return f"{whole} {label}" if whole > 0 else label
-    return f"{rounded:.4f}".rstrip("0").rstrip(".")
+                return f"{sign}{whole} {label}" if whole > 0 else f"{sign}{label}"
+    return f"{sign}{mag:.4f}".rstrip("0").rstrip(".")
 
 
 def parse_qty_text(raw: str) -> float:
