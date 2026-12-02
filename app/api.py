@@ -37,9 +37,17 @@ class DogUpdate(BaseModel):
     active: bool | None = None
 
 
+class MedicationDogDose(BaseModel):
+    dog_id: int | None = None
+    dog_name: str | None = None
+    dose_lunch: float = Field(default=0.0, ge=0.0)
+    dose_dinner: float = Field(default=0.0, ge=0.0)
+
+
 class MedicationCreate(BaseModel):
     dog_id: int | None = None
     dog_name: str | None = None
+    dog_doses: list[MedicationDogDose] | None = None
     name: str = Field(min_length=1, max_length=120)
     unit: Literal["pills", "ml", "drops"] = "pills"
     dose_lunch: float = Field(default=0.0, ge=0.0)
@@ -58,6 +66,7 @@ class MedicationCreate(BaseModel):
 class MedicationUpdate(BaseModel):
     dog_id: int | None = None
     dog_name: str | None = None
+    dog_doses: list[MedicationDogDose] | None = None
     name: str | None = Field(default=None, min_length=1, max_length=120)
     unit: Literal["pills", "ml", "drops"] | None = None
     dose_lunch: float | None = Field(default=None, ge=0.0)
@@ -312,6 +321,7 @@ async def create_medication(body: MedicationCreate, request: Request) -> dict[st
         med = db.create_medication(
             dog_id=body.dog_id,
             dog_name=body.dog_name,
+            dog_doses=[d.model_dump() for d in body.dog_doses] if body.dog_doses is not None else None,
             name=body.name,
             unit=body.unit,
             dose_lunch=body.dose_lunch,
@@ -344,6 +354,7 @@ async def update_medication(
             med_id,
             dog_id=body.dog_id,
             dog_name=body.dog_name,
+            dog_doses=[d.model_dump() for d in body.dog_doses] if body.dog_doses is not None else None,
             name=body.name,
             unit=body.unit,
             dose_lunch=body.dose_lunch,

@@ -254,3 +254,52 @@ def test_stock_list_orders_by_lowest_days():
     ]
     txt = format_stock_list(meds, date(2026, 11, 21))
     assert txt.index("Baja") < txt.index("Alta")
+
+
+def test_shared_medication_due_meds_checklist_and_stock():
+    shared_med = {
+        "id": 10,
+        "dog_id": 1,
+        "dog_name": "Pancho y Tito",
+        "is_shared": True,
+        "dog_doses": [
+            {"dog_id": 1, "dog_name": "Pancho", "dose_lunch": 0.5, "dose_dinner": 0.5},
+            {"dog_id": 2, "dog_name": "Tito", "dose_lunch": 0.25, "dose_dinner": 0.0},
+        ],
+        "name": "Omeprazol",
+        "unit": "pills",
+        "dose_lunch": 0.75,
+        "dose_dinner": 0.5,
+        "timing": "fasting_before",
+        "fasting_offset_min": 30,
+        "interval_days": 1,
+        "start_date": "2026-11-01",
+        "end_date": None,
+        "stock_quantity": 5.0,
+        "alert_days": 5,
+        "active": 1,
+        "notes": "",
+    }
+    # Combined daily consumption = 0.75 + 0.5 = 1.25/day -> 5.0 / 1.25 = 4 days
+    st = calculate_stock_status(shared_med, date(2026, 11, 21))
+    assert st["days_stock"] == 4
+    assert st["should_alert"] is True
+
+    # Lunch: both dogs due (0.5 + 0.25 = 0.75)
+    due_lunch = get_due_meds([shared_med], date(2026, 11, 21), "lunch")
+    assert len(due_lunch) == 1
+    assert due_lunch[0]["due_dose"] == 0.75
+    assert len(due_lunch[0]["due_dog_doses"]) == 2
+
+    checklist_lunch = format_dm_checklist("2026-11-21", "lunch", due_lunch)
+    assert "🐾 *Pancho*\n  • *Omeprazol*: 1/2 pastilla" in checklist_lunch
+    assert "🐾 *Tito*\n  • *Omeprazol*: 1/4 pastilla" in checklist_lunch
+
+    # Dinner: only Pancho due (0.5)
+    due_dinner = get_due_meds([shared_med], date(2026, 11, 21), "dinner")
+    assert len(due_dinner) == 1
+    assert due_dinner[0]["due_dose"] == 0.5
+    assert len(due_dinner[0]["due_dog_doses"]) == 1
+    checklist_dinner = format_dm_checklist("2026-11-21", "dinner", due_dinner)
+    assert "🐾 *Pancho*" in checklist_dinner
+    assert "🐾 *Tito*" not in checklist_dinner

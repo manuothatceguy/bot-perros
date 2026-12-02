@@ -8,7 +8,7 @@ import time
 from typing import Any, Iterator
 
 from app.config import Settings
-from app.logic import extract_wa_msg_key
+from app.logic import extract_wa_msg_key, join_dog_names, normalize_text
 
 
 DEFAULT_DOGS = ("Pancho", "Tito")
@@ -119,6 +119,17 @@ CREATE TABLE IF NOT EXISTS medication_photos (
 );
 
 CREATE INDEX IF NOT EXISTS idx_medication_photos_med_id ON medication_photos(med_id);
+
+CREATE TABLE IF NOT EXISTS medication_dogs (
+    med_id INTEGER NOT NULL REFERENCES medications(id) ON DELETE CASCADE,
+    dog_id INTEGER NOT NULL REFERENCES dogs(id) ON DELETE CASCADE,
+    dog_name TEXT NOT NULL,
+    dose_lunch REAL NOT NULL DEFAULT 0,
+    dose_dinner REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (med_id, dog_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_medication_dogs_dog_id ON medication_dogs(dog_id);
 """
 
 
@@ -180,6 +191,14 @@ class Database:
                 self.conn.execute(
                     "ALTER TABLE appointments ADD COLUMN google_calendar_event_id TEXT"
                 )
+            self.conn.execute(
+                """
+                INSERT OR IGNORE INTO medication_dogs (med_id, dog_id, dog_name, dose_lunch, dose_dinner)
+                SELECT id, dog_id, dog_name, dose_lunch, dose_dinner
+                FROM medications
+                WHERE id NOT IN (SELECT DISTINCT med_id FROM medication_dogs)
+                """
+            )
             count = self.conn.execute("SELECT COUNT(*) FROM dogs").fetchone()[0]
             if count == 0:
                 for dog_name in DEFAULT_DOGS:
@@ -314,9 +333,24 @@ class Database:
             )
             if new_name != existing["name"]:
                 conn.execute(
-                    "UPDATE medications SET dog_name = ? WHERE dog_id = ?",
+                    "UPDATE medication_dogs SET dog_name = ? WHERE dog_id = ?",
                     (new_name, dog_id),
                 )
+                affected = conn.execute(
+                    "SELECT DISTINCT med_id FROM medication_dogs WHERE dog_id = ?",
+                    (dog_id,),
+                ).fetchall()
+                for arow in affected:
+                    mid = int(arow["med_id"])
+                    md_rows = conn.execute(
+                        "SELECT dog_name FROM medication_dogs WHERE med_id = ? ORDER BY dog_id ASC",
+                        (mid,),
+                    ).fetchall()
+                    joined = join_dog_names([r["dog_name"] for r in md_rows])
+                    conn.execute(
+                        "UPDATE medications SET dog_name = ? WHERE id = ?",
+                        (joined, mid),
+                    )
                 conn.execute(
                     "UPDATE appointments SET dog_name = ? WHERE dog_id = ?",
                     (new_name, dog_id),
@@ -324,11 +358,188 @@ class Database:
         return self.get_dog(dog_id)
 
     def delete_dog(self, dog_id: int) -> bool:
+        now = int(time.time())
         with self._tx() as conn:
+            affected = [
+                int(r["med_id"])
+                for r in conn.execute(
+                    "SELECT DISTINCT med_id FROM medication_dogs WHERE dog_id = ?",
+                    (dog_id,),
+                ).fetchall()
+            ]
+            conn.execute("DELETE FROM medication_dogs WHERE dog_id = ?", (dog_id,))
+            for mid in affected:
+                remaining = conn.execute(
+                    "SELECT dog_id, dog_name, dose_lunch, dose_dinner FROM medication_dogs "
+                    "WHERE med_id = ? ORDER BY dog_id ASC",
+                    (mid,),
+                ).fetchall()
+                if remaining:
+                    conn.execute(
+                        """
+                        UPDATE medications SET
+                            dog_id = ?,
+                            dog_name = ?,
+                            dose_lunch = ?,
+                            dose_dinner = ?,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            int(remaining[0]["dog_id"]),
+                            join_dog_names([r["dog_name"] for r in remaining]),
+                            round(sum(float(r["dose_lunch"]) for r in remaining), 4),
+                            round(sum(float(r["dose_dinner"]) for r in remaining), 4),
+                            now,
+                            mid,
+                        ),
+                    )
+                else:
+                    conn.execute("DELETE FROM medications WHERE id = ?", (mid,))
             cur = conn.execute("DELETE FROM dogs WHERE id = ?", (dog_id,))
             return cur.rowcount > 0
 
     # ---- Medications ----
+
+    def _attach_dog_doses(
+        self, conn: sqlite3.Connection, meds: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        if not meds:
+            return meds
+        ids = [int(m["id"]) for m in meds]
+        placeholders = ",".join("?" for _ in ids)
+        rows = conn.execute(
+            f"SELECT med_id, dog_id, dog_name, dose_lunch, dose_dinner "
+            f"FROM medication_dogs WHERE med_id IN ({placeholders}) "
+            f"ORDER BY med_id ASC, dog_id ASC",
+            ids,
+        ).fetchall()
+        by_med: dict[int, list[dict[str, Any]]] = {}
+        for r in rows:
+            by_med.setdefault(int(r["med_id"]), []).append(
+                {
+                    "dog_id": int(r["dog_id"]),
+                    "dog_name": r["dog_name"],
+                    "dose_lunch": float(r["dose_lunch"]),
+                    "dose_dinner": float(r["dose_dinner"]),
+                }
+            )
+        for m in meds:
+            doses = by_med.get(int(m["id"]))
+            if not doses:
+                doses = [
+                    {
+                        "dog_id": int(m["dog_id"]),
+                        "dog_name": m["dog_name"],
+                        "dose_lunch": float(m["dose_lunch"]),
+                        "dose_dinner": float(m["dose_dinner"]),
+                    }
+                ]
+            m["dog_doses"] = doses
+            m["is_shared"] = len(doses) > 1
+        return meds
+
+    def _resolve_dog_row(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        dog_id: int | None = None,
+        dog_name: str | None = None,
+        create_if_missing: bool = False,
+        now: int | None = None,
+    ) -> sqlite3.Row:
+        ts = now if now is not None else int(time.time())
+        dog_row = None
+        if dog_id is not None:
+            dog_row = conn.execute("SELECT * FROM dogs WHERE id = ?", (dog_id,)).fetchone()
+        elif dog_name:
+            clean = dog_name.strip()
+            dog_row = conn.execute(
+                "SELECT * FROM dogs WHERE name = ? COLLATE NOCASE",
+                (clean,),
+            ).fetchone()
+            if dog_row is None and create_if_missing and clean:
+                cur = conn.execute(
+                    "INSERT INTO dogs (name, notes, active, created_at) VALUES (?, '', 1, ?)",
+                    (clean, ts),
+                )
+                dog_row = conn.execute(
+                    "SELECT * FROM dogs WHERE id = ?", (cur.lastrowid,)
+                ).fetchone()
+        if dog_row is None:
+            raise ValueError(
+                f"Perro '{dog_name}' no encontrado." if dog_name else "Perro no encontrado."
+            )
+        return dog_row
+
+    def _resolve_dog_doses_entries(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        dog_doses: list[dict[str, Any]] | None,
+        dog_id: int | None,
+        dog_name: str | None,
+        dose_lunch: float,
+        dose_dinner: float,
+        create_if_missing: bool,
+        now: int,
+    ) -> list[dict[str, Any]]:
+        if dog_doses is not None:
+            if not dog_doses:
+                raise ValueError("Tenés que seleccionar al menos un perro.")
+            resolved_by_id: dict[int, dict[str, Any]] = {}
+            for entry in dog_doses:
+                drow = self._resolve_dog_row(
+                    conn,
+                    dog_id=entry.get("dog_id"),
+                    dog_name=entry.get("dog_name"),
+                    create_if_missing=create_if_missing,
+                    now=now,
+                )
+                did = int(drow["id"])
+                resolved_by_id[did] = {
+                    "dog_id": did,
+                    "dog_name": drow["name"],
+                    "dose_lunch": round(max(0.0, float(entry.get("dose_lunch") or 0.0)), 4),
+                    "dose_dinner": round(max(0.0, float(entry.get("dose_dinner") or 0.0)), 4),
+                }
+            return sorted(resolved_by_id.values(), key=lambda x: x["dog_id"])
+
+        if dog_id is None and dog_name and normalize_text(dog_name) in ("ambos", "todos", "ambos perros", "todos los perros"):
+            active_dogs = conn.execute(
+                "SELECT * FROM dogs WHERE active = 1 ORDER BY id ASC"
+            ).fetchall()
+            if not active_dogs:
+                active_dogs = conn.execute("SELECT * FROM dogs ORDER BY id ASC").fetchall()
+            if not active_dogs:
+                raise ValueError("No hay perros registrados.")
+            dl = round(max(0.0, float(dose_lunch)), 4)
+            dd = round(max(0.0, float(dose_dinner)), 4)
+            return [
+                {
+                    "dog_id": int(d["id"]),
+                    "dog_name": d["name"],
+                    "dose_lunch": dl,
+                    "dose_dinner": dd,
+                }
+                for d in active_dogs
+            ]
+
+        drow = self._resolve_dog_row(
+            conn,
+            dog_id=dog_id,
+            dog_name=dog_name,
+            create_if_missing=create_if_missing,
+            now=now,
+        )
+        return [
+            {
+                "dog_id": int(drow["id"]),
+                "dog_name": drow["name"],
+                "dose_lunch": round(max(0.0, float(dose_lunch)), 4),
+                "dose_dinner": round(max(0.0, float(dose_dinner)), 4),
+            }
+        ]
 
     def list_medications(
         self, active_only: bool = False, dog_id: int | None = None
@@ -338,7 +549,9 @@ class Database:
         if active_only:
             clauses.append("active = 1")
         if dog_id is not None:
-            clauses.append("dog_id = ?")
+            clauses.append(
+                "EXISTS (SELECT 1 FROM medication_dogs md WHERE md.med_id = medications.id AND md.dog_id = ?)"
+            )
             params.append(dog_id)
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._lock:
@@ -346,18 +559,21 @@ class Database:
                 f"SELECT * FROM medications{where} ORDER BY dog_name COLLATE NOCASE ASC, name COLLATE NOCASE ASC",
                 params,
             ).fetchall()
-            return [dict(r) for r in rows]
+            return self._attach_dog_doses(self.conn, [dict(r) for r in rows])
 
     def get_medication(self, med_id: int) -> dict[str, Any] | None:
         with self._lock:
             row = self.conn.execute("SELECT * FROM medications WHERE id = ?", (med_id,)).fetchone()
-            return _row_to_dict(row)
+            if row is None:
+                return None
+            return self._attach_dog_doses(self.conn, [dict(row)])[0]
 
     def create_medication(
         self,
         *,
         dog_id: int | None = None,
         dog_name: str | None = None,
+        dog_doses: list[dict[str, Any]] | None = None,
         name: str,
         unit: str,
         dose_lunch: float = 0.0,
@@ -375,24 +591,20 @@ class Database:
     ) -> dict[str, Any]:
         now = int(time.time())
         with self._tx() as conn:
-            dog_row = None
-            if dog_id is not None:
-                dog_row = conn.execute("SELECT * FROM dogs WHERE id = ?", (dog_id,)).fetchone()
-            elif dog_name:
-                dog_row = conn.execute(
-                    "SELECT * FROM dogs WHERE name = ? COLLATE NOCASE",
-                    (dog_name.strip(),),
-                ).fetchone()
-                if dog_row is None:
-                    cur = conn.execute(
-                        "INSERT INTO dogs (name, notes, active, created_at) VALUES (?, '', 1, ?)",
-                        (dog_name.strip(), now),
-                    )
-                    dog_row = conn.execute(
-                        "SELECT * FROM dogs WHERE id = ?", (cur.lastrowid,)
-                    ).fetchone()
-            if dog_row is None:
-                raise ValueError("Perro no encontrado.")
+            entries = self._resolve_dog_doses_entries(
+                conn,
+                dog_doses=dog_doses,
+                dog_id=dog_id,
+                dog_name=dog_name,
+                dose_lunch=dose_lunch,
+                dose_dinner=dose_dinner,
+                create_if_missing=True,
+                now=now,
+            )
+            primary_dog_id = entries[0]["dog_id"]
+            display_dog_name = join_dog_names([e["dog_name"] for e in entries])
+            total_lunch = round(sum(e["dose_lunch"] for e in entries), 4)
+            total_dinner = round(sum(e["dose_dinner"] for e in entries), 4)
 
             qty = round(max(0.0, float(stock_quantity)), 4)
             cur = conn.execute(
@@ -404,12 +616,12 @@ class Database:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    dog_row["id"],
-                    dog_row["name"],
+                    primary_dog_id,
+                    display_dog_name,
                     name.strip(),
                     unit,
-                    round(max(0.0, float(dose_lunch)), 4),
-                    round(max(0.0, float(dose_dinner)), 4),
+                    total_lunch,
+                    total_dinner,
                     timing,
                     max(0, int(fasting_offset_min)),
                     max(1, int(interval_days)),
@@ -424,6 +636,14 @@ class Database:
                 ),
             )
             med_id = int(cur.lastrowid)
+            for e in entries:
+                conn.execute(
+                    """
+                    INSERT INTO medication_dogs (med_id, dog_id, dog_name, dose_lunch, dose_dinner)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (med_id, e["dog_id"], e["dog_name"], e["dose_lunch"], e["dose_dinner"]),
+                )
             if qty > 0:
                 conn.execute(
                     "INSERT INTO stock_movements (med_id, delta, reason, user, created_at) VALUES (?, ?, ?, ?, ?)",
@@ -437,6 +657,7 @@ class Database:
         *,
         dog_id: int | None = None,
         dog_name: str | None = None,
+        dog_doses: list[dict[str, Any]] | None = None,
         name: str | None = None,
         unit: str | None = None,
         dose_lunch: float | None = None,
@@ -458,23 +679,69 @@ class Database:
             if existing is None:
                 return None
 
-            resolved_dog_id = existing["dog_id"]
+            existing_md = conn.execute(
+                "SELECT dog_id, dog_name, dose_lunch, dose_dinner FROM medication_dogs "
+                "WHERE med_id = ? ORDER BY dog_id ASC",
+                (med_id,),
+            ).fetchall()
+
+            resolved_dog_id = int(existing["dog_id"])
             resolved_dog_name = existing["dog_name"]
-            if dog_id is not None:
-                drow = conn.execute("SELECT * FROM dogs WHERE id = ?", (dog_id,)).fetchone()
-                if drow is None:
-                    raise ValueError("Perro no encontrado.")
-                resolved_dog_id = drow["id"]
-                resolved_dog_name = drow["name"]
-            elif dog_name is not None:
-                drow = conn.execute(
-                    "SELECT * FROM dogs WHERE name = ? COLLATE NOCASE",
-                    (dog_name.strip(),),
-                ).fetchone()
-                if drow is None:
-                    raise ValueError(f"Perro '{dog_name}' no encontrado.")
-                resolved_dog_id = drow["id"]
-                resolved_dog_name = drow["name"]
+            new_dose_lunch = float(existing["dose_lunch"])
+            new_dose_dinner = float(existing["dose_dinner"])
+            new_entries: list[dict[str, Any]] | None = None
+
+            if dog_doses is not None:
+                new_entries = self._resolve_dog_doses_entries(
+                    conn,
+                    dog_doses=dog_doses,
+                    dog_id=None,
+                    dog_name=None,
+                    dose_lunch=0.0,
+                    dose_dinner=0.0,
+                    create_if_missing=False,
+                    now=now,
+                )
+            elif dog_id is not None or dog_name is not None:
+                dl = float(existing["dose_lunch"]) if dose_lunch is None else round(max(0.0, float(dose_lunch)), 4)
+                dd = float(existing["dose_dinner"]) if dose_dinner is None else round(max(0.0, float(dose_dinner)), 4)
+                new_entries = self._resolve_dog_doses_entries(
+                    conn,
+                    dog_doses=None,
+                    dog_id=dog_id,
+                    dog_name=dog_name,
+                    dose_lunch=dl,
+                    dose_dinner=dd,
+                    create_if_missing=False,
+                    now=now,
+                )
+            elif dose_lunch is not None or dose_dinner is not None:
+                new_dose_lunch = float(existing["dose_lunch"]) if dose_lunch is None else round(max(0.0, float(dose_lunch)), 4)
+                new_dose_dinner = float(existing["dose_dinner"]) if dose_dinner is None else round(max(0.0, float(dose_dinner)), 4)
+                if len(existing_md) == 1:
+                    new_entries = [
+                        {
+                            "dog_id": int(existing_md[0]["dog_id"]),
+                            "dog_name": existing_md[0]["dog_name"],
+                            "dose_lunch": new_dose_lunch,
+                            "dose_dinner": new_dose_dinner,
+                        }
+                    ]
+
+            if new_entries is not None:
+                resolved_dog_id = new_entries[0]["dog_id"]
+                resolved_dog_name = join_dog_names([e["dog_name"] for e in new_entries])
+                new_dose_lunch = round(sum(e["dose_lunch"] for e in new_entries), 4)
+                new_dose_dinner = round(sum(e["dose_dinner"] for e in new_entries), 4)
+                conn.execute("DELETE FROM medication_dogs WHERE med_id = ?", (med_id,))
+                for e in new_entries:
+                    conn.execute(
+                        """
+                        INSERT INTO medication_dogs (med_id, dog_id, dog_name, dose_lunch, dose_dinner)
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (med_id, e["dog_id"], e["dog_name"], e["dose_lunch"], e["dose_dinner"]),
+                    )
 
             new_stock = existing["stock_quantity"]
             if stock_quantity is not None:
@@ -502,8 +769,8 @@ class Database:
                     resolved_dog_name,
                     existing["name"] if name is None else name.strip(),
                     existing["unit"] if unit is None else unit,
-                    existing["dose_lunch"] if dose_lunch is None else round(max(0.0, float(dose_lunch)), 4),
-                    existing["dose_dinner"] if dose_dinner is None else round(max(0.0, float(dose_dinner)), 4),
+                    new_dose_lunch,
+                    new_dose_dinner,
                     existing["timing"] if timing is None else timing,
                     existing["fasting_offset_min"] if fasting_offset_min is None else max(0, int(fasting_offset_min)),
                     existing["interval_days"] if interval_days is None else max(1, int(interval_days)),
@@ -809,6 +1076,7 @@ class Database:
                 "SELECT * FROM dose_logs WHERE date = ? AND meal = ?",
                 (date_str, meal),
             ).fetchone()
+            self._attach_dog_doses(conn, updated_meds)
             return False, dict(updated_log), updated_meds  # type: ignore[arg-type]
 
     # ---- Appointments ----
@@ -1111,14 +1379,22 @@ class Database:
             return [r["filename"] for r in rows]
 
     def list_photo_filenames_for_dog(self, dog_id: int) -> list[str]:
+        """Return photo filenames for medications belonging exclusively to dog_id."""
         with self._lock:
             rows = self.conn.execute(
                 """
                 SELECT mp.filename
                 FROM medication_photos mp
                 JOIN medications m ON m.id = mp.med_id
-                WHERE m.dog_id = ?
+                WHERE EXISTS (
+                    SELECT 1 FROM medication_dogs md
+                    WHERE md.med_id = m.id AND md.dog_id = ?
+                )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM medication_dogs md2
+                    WHERE md2.med_id = m.id AND md2.dog_id != ?
+                )
                 """,
-                (dog_id,),
+                (dog_id, dog_id),
             ).fetchall()
             return [r["filename"] for r in rows]

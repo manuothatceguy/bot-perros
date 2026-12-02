@@ -137,6 +137,24 @@
     .row-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
     .check-row { display: flex; align-items: center; gap: 8px; font-size: 0.9rem; margin: 8px 0; cursor: pointer; }
     .check-row input { width: auto; }
+    .dog-picker { display: flex; flex-wrap: wrap; gap: 8px; }
+    .dog-toggle {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 7px 12px; border-radius: 10px;
+      border: 1px solid var(--border); background: var(--bg);
+      font-size: 0.88rem; font-weight: 600; cursor: pointer; user-select: none;
+    }
+    .dog-toggle input { width: auto; margin: 0; accent-color: var(--accent); }
+    .dog-toggle.checked {
+      background: rgba(56,189,248,.16); border-color: var(--accent); color: #e0f2fe;
+    }
+    .dog-dose-box {
+      background: var(--bg); border: 1px solid var(--border);
+      border-radius: 10px; padding: 10px; margin-bottom: 10px;
+    }
+    .dog-dose-head {
+      font-size: 0.84rem; font-weight: 700; color: #7dd3fc; margin-bottom: 6px;
+    }
 
     /* Bottom Navigation */
     nav.tabs {
@@ -622,10 +640,20 @@
 
         const renderGroup = (title, items) => {
           if (!items.length) return "";
+          const expanded = [];
+          items.forEach(it => {
+            if (it.due_dog_doses && it.due_dog_doses.length) {
+              it.due_dog_doses.forEach(dd => {
+                expanded.push({ ...it, dog_name: dd.dog_name, due_dose: dd.due_dose });
+              });
+            } else {
+              expanded.push(it);
+            }
+          });
           return `
             <div class="timing-group">
               <div class="timing-title">${title}</div>
-              ${items.map(it => {
+              ${expanded.map(it => {
                 const pCount = (it.photos || []).length;
                 const photoAction = pCount === 1
                   ? `openLightbox('${esc(it.photos[0].url)}', '${esc(it.dog_name + " — " + it.name)}')`
@@ -687,6 +715,7 @@
       const chips = [
         { id: "all", label: "Todos" },
         ...dash.dogs.map(d => ({ id: `dog:${d.id}`, label: d.name })),
+        ...(dash.dogs.length > 1 ? [{ id: "shared", label: "🐾 Compartidos" }] : []),
         { id: "alerts", label: "🚨 Alertas" },
       ];
       filterEl.innerHTML = chips.map(c => `
@@ -696,7 +725,13 @@
       let meds = dash.medications;
       if (state.medFilter.startsWith("dog:")) {
         const id = Number(state.medFilter.split(":")[1]);
-        meds = meds.filter(m => m.dog_id === id);
+        meds = meds.filter(m =>
+          (m.dog_doses && m.dog_doses.length)
+            ? m.dog_doses.some(d => d.dog_id === id)
+            : m.dog_id === id
+        );
+      } else if (state.medFilter === "shared") {
+        meds = meds.filter(m => m.is_shared);
       } else if (state.medFilter === "alerts") {
         meds = meds.filter(m => m.stock_status && m.stock_status.should_alert);
       }
@@ -726,6 +761,12 @@
             after_food: "💊 Post comida",
           };
 
+          const doseLineHtml = (m.is_shared && m.dog_doses && m.dog_doses.length > 1)
+            ? m.dog_doses.map(dd =>
+                `<strong>${esc(dd.dog_name)}</strong>: Alm <strong>${fmtQty(dd.dose_lunch, m.unit)}</strong> · Cena <strong>${fmtQty(dd.dose_dinner, m.unit)}</strong>`
+              ).join(" &nbsp;|&nbsp; ") + ` ${fmtUnit(m.unit, 2)}`
+            : `Almuerzo: <strong>${fmtQty(m.dose_lunch, m.unit)}</strong> · Cena: <strong>${fmtQty(m.dose_dinner, m.unit)}</strong> ${fmtUnit(m.unit, 2)}`;
+
           return `
             <div class="card">
               <div class="card-head">
@@ -733,6 +774,7 @@
                   <h3 class="card-title">${esc(m.dog_name)} — ${esc(m.name)}</h3>
                   <div style="margin-top:5px; display:flex; gap:6px; flex-wrap:wrap;">
                     ${stockBadge}
+                    ${m.is_shared ? `<span class="badge accent">🐾 Stock compartido</span>` : ""}
                     <span class="badge accent">${timingMap[m.timing] || m.timing}</span>
                     ${m.interval_days > 1 ? `<span class="badge">Cada ${m.interval_days} días</span>` : ""}
                     ${m.end_date && !st.is_expired ? `<span class="badge">Hasta ${fmtDateStr(m.end_date)}</span>` : ""}
@@ -744,7 +786,7 @@
                 </div>
               </div>
               <div class="muted">
-                Almuerzo: <strong>${fmtQty(m.dose_lunch, m.unit)}</strong> · Cena: <strong>${fmtQty(m.dose_dinner, m.unit)}</strong> ${fmtUnit(m.unit, 2)}
+                ${doseLineHtml}
                 ${m.notes ? ` · ${esc(m.notes)}` : ""}
               </div>
               ${(m.photos && m.photos.length) ? `
@@ -973,26 +1015,136 @@
       } catch (err) { toast(err.message, "err"); }
     }
 
-    function syncMedUnitLabels() {
-      const unitEl = document.getElementById("medUnit");
-      if (!unitEl) return;
-      const u = unitEl.value;
-      const lunchLbl = document.getElementById("medLunchLabel");
-      const dinnerLbl = document.getElementById("medDinnerLabel");
-      const stockLbl = document.getElementById("medStockLabel");
+    let medModalDraftDoses = {};
+
+    function getMedUnitLabels(u) {
       if (u === "pills") {
-        lunchLbl.textContent = "Dosis Almuerzo (pastillas, ej. 1/8, 1/2, 1)";
-        dinnerLbl.textContent = "Dosis Cena (pastillas)";
-        stockLbl.textContent = "Stock actual (pastillas enteras, ej. 10 o 9 3/4)";
-      } else if (u === "ml") {
-        lunchLbl.textContent = "Dosis Almuerzo (en ml)";
-        dinnerLbl.textContent = "Dosis Cena (en ml)";
-        stockLbl.textContent = "Stock actual (ml totales)";
-      } else {
-        lunchLbl.textContent = "Dosis Almuerzo (en gotas)";
-        dinnerLbl.textContent = "Dosis Cena (en gotas)";
-        stockLbl.textContent = "Stock actual (gotas totales)";
+        return {
+          lunch: "Dosis Almuerzo (pastillas, ej. 1/8, 1/2, 1)",
+          dinner: "Dosis Cena (pastillas)",
+          stock: "Stock actual (pastillas enteras, ej. 10 o 9 3/4)",
+        };
       }
+      if (u === "ml") {
+        return {
+          lunch: "Dosis Almuerzo (en ml)",
+          dinner: "Dosis Cena (en ml)",
+          stock: "Stock actual (ml totales)",
+        };
+      }
+      return {
+        lunch: "Dosis Almuerzo (en gotas)",
+        dinner: "Dosis Cena (en gotas)",
+        stock: "Stock actual (gotas totales)",
+      };
+    }
+
+    function captureMedDraftDoses() {
+      document.querySelectorAll("[data-dose-dog]").forEach(el => {
+        const dogId = Number(el.dataset.doseDog);
+        const meal = el.dataset.doseMeal;
+        if (!medModalDraftDoses[dogId]) medModalDraftDoses[dogId] = { lunch: "0", dinner: "0" };
+        medModalDraftDoses[dogId][meal] = el.value;
+      });
+    }
+
+    function getSelectedMedDogIds() {
+      return Array.from(document.querySelectorAll(".med-dog-chk:checked")).map(cb => Number(cb.value));
+    }
+
+    function renderMedDoseInputs() {
+      const container = document.getElementById("medDosesContainer");
+      if (!container) return;
+      const dash = state.dashboard;
+      const unit = document.getElementById("medUnit")?.value || "pills";
+      const labels = getMedUnitLabels(unit);
+      const selectedIds = getSelectedMedDogIds();
+
+      document.querySelectorAll(".dog-toggle").forEach(lbl => {
+        const cb = lbl.querySelector("input");
+        lbl.classList.toggle("checked", Boolean(cb && cb.checked));
+      });
+
+      const stockLbl = document.getElementById("medStockLabel");
+      if (stockLbl) {
+        stockLbl.textContent = selectedIds.length > 1 ? `${labels.stock} (compartido)` : labels.stock;
+      }
+
+      if (!selectedIds.length) {
+        container.innerHTML = `<div class="muted" style="margin-bottom:10px;">Seleccioná al menos un perro.</div>`;
+        return;
+      }
+
+      if (selectedIds.length === 1) {
+        const did = selectedIds[0];
+        const d = medModalDraftDoses[did] || { lunch: "0", dinner: "0" };
+        container.innerHTML = `
+          <div class="row-2">
+            <div class="field">
+              <label>${labels.lunch}</label>
+              <input type="text" inputmode="decimal" data-dose-dog="${did}" data-dose-meal="lunch" value="${esc(d.lunch)}" placeholder="0, 1/8, 1/2, 1" />
+            </div>
+            <div class="field">
+              <label>${labels.dinner}</label>
+              <input type="text" inputmode="decimal" data-dose-dog="${did}" data-dose-meal="dinner" value="${esc(d.dinner)}" placeholder="0, 1/8, 1/2, 1" />
+            </div>
+          </div>`;
+        return;
+      }
+
+      const dogsById = Object.fromEntries(dash.dogs.map(d => [d.id, d]));
+      container.innerHTML = `
+        <div class="muted" style="margin-bottom:8px;">🐾 Stock compartido: cada toma descuenta el total de los perros seleccionados.</div>
+        ${selectedIds.map(did => {
+          const dog = dogsById[did];
+          const d = medModalDraftDoses[did] || { lunch: "0", dinner: "0" };
+          return `
+            <div class="dog-dose-box">
+              <div class="dog-dose-head">🐾 ${esc(dog ? dog.name : `Perro #${did}`)}</div>
+              <div class="row-2">
+                <div class="field" style="margin-bottom:0;">
+                  <label>${labels.lunch}</label>
+                  <input type="text" inputmode="decimal" data-dose-dog="${did}" data-dose-meal="lunch" value="${esc(d.lunch)}" placeholder="0, 1/8, 1/2, 1" />
+                </div>
+                <div class="field" style="margin-bottom:0;">
+                  <label>${labels.dinner}</label>
+                  <input type="text" inputmode="decimal" data-dose-dog="${did}" data-dose-meal="dinner" value="${esc(d.dinner)}" placeholder="0, 1/8, 1/2, 1" />
+                </div>
+              </div>
+            </div>`;
+        }).join("")}`;
+    }
+
+    function onMedDogToggle(changedDogId) {
+      captureMedDraftDoses();
+      const cb = document.querySelector(`.med-dog-chk[value="${changedDogId}"]`);
+      if (cb && cb.checked && !medModalDraftDoses[changedDogId]) {
+        const otherId = getSelectedMedDogIds().find(id => id !== changedDogId);
+        const seed = otherId && medModalDraftDoses[otherId]
+          ? { ...medModalDraftDoses[otherId] }
+          : { lunch: "0", dinner: "0" };
+        medModalDraftDoses[changedDogId] = seed;
+      }
+      renderMedDoseInputs();
+    }
+
+    function selectAllMedDogs() {
+      captureMedDraftDoses();
+      const currentSelected = getSelectedMedDogIds();
+      const seed = currentSelected.length && medModalDraftDoses[currentSelected[0]]
+        ? { ...medModalDraftDoses[currentSelected[0]] }
+        : { lunch: "0", dinner: "0" };
+      document.querySelectorAll(".med-dog-chk").forEach(cb => {
+        const did = Number(cb.value);
+        cb.checked = true;
+        if (!medModalDraftDoses[did]) medModalDraftDoses[did] = { ...seed };
+      });
+      renderMedDoseInputs();
+    }
+
+    function syncMedUnitLabels() {
+      captureMedDraftDoses();
+      renderMedDoseInputs();
     }
 
     function openMedModal(medId = null) {
@@ -1000,17 +1152,53 @@
       const med = medId ? dash.medications.find(m => m.id === medId) : null;
       const today = dash.today;
       const curUnit = med?.unit || "pills";
+
+      medModalDraftDoses = {};
+      let initialDogIds = [];
+      if (med && med.dog_doses && med.dog_doses.length) {
+        med.dog_doses.forEach(dd => {
+          initialDogIds.push(dd.dog_id);
+          medModalDraftDoses[dd.dog_id] = {
+            lunch: fmtQty(dd.dose_lunch, curUnit),
+            dinner: fmtQty(dd.dose_dinner, curUnit),
+          };
+        });
+      } else if (med) {
+        initialDogIds = [med.dog_id];
+        medModalDraftDoses[med.dog_id] = {
+          lunch: fmtQty(med.dose_lunch, curUnit),
+          dinner: fmtQty(med.dose_dinner, curUnit),
+        };
+      } else if (dash.dogs.length) {
+        initialDogIds = [dash.dogs[0].id];
+        medModalDraftDoses[dash.dogs[0].id] = { lunch: "0", dinner: "0" };
+      }
+
       openModal(`
         <div class="modal-head">
           <h3>${med ? "Editar medicamento" : "Nuevo medicamento"}</h3>
           <button class="btn btn-sm" onclick="closeModal()">✕</button>
         </div>
+        <div class="field">
+          <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:5px;">
+            <label style="margin:0;">Perros (podés elegir más de uno para compartir stock)</label>
+            ${dash.dogs.length > 1 ? `<button type="button" class="btn btn-sm" style="padding:3px 8px; font-size:0.74rem;" onclick="selectAllMedDogs()">Ambos</button>` : ""}
+          </div>
+          <div class="dog-picker">
+            ${dash.dogs.map(d => {
+              const isChecked = initialDogIds.includes(d.id);
+              return `
+                <label class="dog-toggle ${isChecked ? "checked" : ""}">
+                  <input type="checkbox" class="med-dog-chk" value="${d.id}" ${isChecked ? "checked" : ""} onchange="onMedDogToggle(${d.id})" />
+                  <span>🐾 ${esc(d.name)}</span>
+                </label>`;
+            }).join("")}
+          </div>
+        </div>
         <div class="row-2">
           <div class="field">
-            <label>Perro</label>
-            <select id="medDog">
-              ${dash.dogs.map(d => `<option value="${d.id}" ${(med ? med.dog_id === d.id : false) ? "selected" : ""}>${esc(d.name)}</option>`).join("")}
-            </select>
+            <label>Nombre del medicamento</label>
+            <input type="text" id="medName" value="${esc(med?.name || "")}" placeholder="Ej: Enalapril 5mg" />
           </div>
           <div class="field">
             <label>Unidad</label>
@@ -1021,20 +1209,7 @@
             </select>
           </div>
         </div>
-        <div class="field">
-          <label>Nombre del medicamento</label>
-          <input type="text" id="medName" value="${esc(med?.name || "")}" placeholder="Ej: Enalapril 5mg" />
-        </div>
-        <div class="row-2">
-          <div class="field">
-            <label id="medLunchLabel">Dosis Almuerzo</label>
-            <input type="text" inputmode="decimal" id="medLunch" value="${med ? fmtQty(med.dose_lunch, curUnit) : "0"}" placeholder="0, 1/8, 1/2, 1" />
-          </div>
-          <div class="field">
-            <label id="medDinnerLabel">Dosis Cena</label>
-            <input type="text" inputmode="decimal" id="medDinner" value="${med ? fmtQty(med.dose_dinner, curUnit) : "0"}" placeholder="0, 1/8, 1/2, 1" />
-          </div>
-        </div>
+        <div id="medDosesContainer"></div>
         <div class="row-2">
           <div class="field">
             <label>Momento (timing)</label>
@@ -1083,24 +1258,39 @@
         </label>
         <button class="btn btn-primary" style="width:100%; margin-top:8px;" onclick="submitMed(${med ? med.id : "null"})">Guardar</button>
       `);
-      syncMedUnitLabels();
+      renderMedDoseInputs();
     }
 
     async function submitMed(medId) {
+      captureMedDraftDoses();
+      const selectedDogIds = getSelectedMedDogIds();
+      if (!selectedDogIds.length) {
+        toast("Seleccioná al menos un perro", "err");
+        return;
+      }
+
+      const dog_doses = [];
+      for (const dogId of selectedDogIds) {
+        const draft = medModalDraftDoses[dogId] || { lunch: "0", dinner: "0" };
+        const dose_lunch = parseQty(draft.lunch || "0");
+        const dose_dinner = parseQty(draft.dinner || "0");
+        if (isNaN(dose_lunch) || isNaN(dose_dinner)) {
+          toast("Revisá las dosis (aceptan decimales o fracciones como 1/8, 1/2, 9 3/4)", "err");
+          return;
+        }
+        dog_doses.push({ dog_id: dogId, dose_lunch, dose_dinner });
+      }
+
       const endVal = document.getElementById("medEnd").value || null;
-      const dose_lunch = parseQty(document.getElementById("medLunch").value || "0");
-      const dose_dinner = parseQty(document.getElementById("medDinner").value || "0");
       const stock_quantity = parseQty(document.getElementById("medStock").value || "0");
-      if (isNaN(dose_lunch) || isNaN(dose_dinner) || isNaN(stock_quantity)) {
-        toast("Revisá dosis y stock (aceptan decimales o fracciones como 1/8, 1/2, 9 3/4)", "err");
+      if (isNaN(stock_quantity)) {
+        toast("Revisá el stock (acepta decimales o fracciones como 10, 9 3/4)", "err");
         return;
       }
       const payload = {
-        dog_id: Number(document.getElementById("medDog").value),
+        dog_doses,
         unit: document.getElementById("medUnit").value,
         name: document.getElementById("medName").value.trim(),
-        dose_lunch,
-        dose_dinner,
         timing: document.getElementById("medTiming").value,
         fasting_offset_min: parseInt(document.getElementById("medOffset").value || "30", 10),
         interval_days: parseInt(document.getElementById("medInterval").value || "1", 10),

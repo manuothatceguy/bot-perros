@@ -27,6 +27,18 @@ def normalize_text(value: str) -> str:
     return " ".join(stripped.lower().strip().split())
 
 
+def join_dog_names(names: list[str]) -> str:
+    """Join dog names naturally in Spanish (e.g. 'Pancho y Tito')."""
+    clean = [n.strip() for n in names if n and n.strip()]
+    if not clean:
+        return "los perros"
+    if len(clean) == 1:
+        return clean[0]
+    if len(clean) == 2:
+        return f"{clean[0]} y {clean[1]}"
+    return ", ".join(clean[:-1]) + f" y {clean[-1]}"
+
+
 PILL_FRACTIONS = (
     (0.125, "1/8"),
     (0.25, "1/4"),
@@ -133,12 +145,26 @@ def is_med_due_on(med: dict[str, Any], target_date: date, meal: str) -> bool:
 def get_due_meds(
     meds: list[dict[str, Any]], target_date: date, meal: str
 ) -> list[dict[str, Any]]:
-    """Return list of due medication dicts enriched with 'due_dose'."""
+    """Return list of due medication dicts enriched with 'due_dose' and 'due_dog_doses'."""
     due: list[dict[str, Any]] = []
     for med in meds:
         if is_med_due_on(med, target_date, meal):
             item = dict(med)
-            item["due_dose"] = get_med_dose(med, meal)
+            dog_doses = med.get("dog_doses") or []
+            due_dog_doses = [
+                {
+                    "dog_id": dd.get("dog_id"),
+                    "dog_name": dd["dog_name"],
+                    "due_dose": round(get_med_dose(dd, meal), 4),
+                }
+                for dd in dog_doses
+                if get_med_dose(dd, meal) > 0.0
+            ]
+            if due_dog_doses:
+                item["due_dog_doses"] = due_dog_doses
+                item["due_dose"] = round(sum(d["due_dose"] for d in due_dog_doses), 4)
+            else:
+                item["due_dose"] = get_med_dose(med, meal)
             due.append(item)
     return due
 
@@ -246,8 +272,16 @@ def calculate_stock_status(
 def _group_by_dog(meds: list[dict[str, Any]]) -> list[tuple[str, list[dict[str, Any]]]]:
     grouped: dict[str, list[dict[str, Any]]] = {}
     for med in meds:
-        dog = med["dog_name"]
-        grouped.setdefault(dog, []).append(med)
+        due_dog_doses = med.get("due_dog_doses")
+        if due_dog_doses:
+            for dd in due_dog_doses:
+                entry = dict(med)
+                entry["dog_name"] = dd["dog_name"]
+                entry["due_dose"] = dd["due_dose"]
+                grouped.setdefault(dd["dog_name"], []).append(entry)
+        else:
+            dog = med["dog_name"]
+            grouped.setdefault(dog, []).append(med)
     return list(grouped.items())
 
 
