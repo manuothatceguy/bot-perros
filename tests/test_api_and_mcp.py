@@ -204,3 +204,86 @@ def test_rest_api_and_mcp_http_endpoints(
         )
         assert r_call.status_code == 200
         assert "Pancho" in json.dumps(r_call.json())
+
+
+def test_shared_medication_rest_mcp_rename_and_delete_dog(
+    settings: Settings, db: Database, fake_waha: FakeWahaClient
+):
+    app = create_app(settings=settings, db=db, waha=fake_waha, enable_scheduler=False)  # type: ignore[arg-type]
+
+    with TestClient(app) as client:
+        dogs = client.get("/api/dogs").json()
+        pancho_id, tito_id = dogs[0]["id"], dogs[1]["id"]
+
+        # Create shared med via REST with per-dog doses
+        r_shared = client.post(
+            "/api/medications",
+            json={
+                "dog_doses": [
+                    {"dog_id": pancho_id, "dose_lunch": 0.5, "dose_dinner": 0.5},
+                    {"dog_id": tito_id, "dose_lunch": 0.25, "dose_dinner": 0.25},
+                ],
+                "name": "Omeprazol",
+                "unit": "pills",
+                "timing": "fasting_before",
+                "start_date": "2026-11-01",
+                "stock_quantity": 15.0,
+                "alert_days": 5,
+            },
+        )
+        assert r_shared.status_code == 201
+        med = r_shared.json()
+        assert med["dog_name"] == "Pancho y Tito"
+        assert med["is_shared"] is True
+        assert med["dose_lunch"] == 0.75
+        assert med["dose_dinner"] == 0.75
+        assert med["stock_status"]["days_stock"] == 10
+        assert len(med["dog_doses"]) == 2
+
+        # Filtering by Tito includes the shared med
+        tito_meds = client.get(f"/api/medications?dog_id={tito_id}").json()
+        assert any(m["id"] == med["id"] for m in tito_meds)
+
+        # Updating dog name updates shared medication display name
+        r_ren = client.put(f"/api/dogs/{pancho_id}", json={"name": "Panchito"})
+        assert r_ren.status_code == 200
+        updated = client.get("/api/medications").json()[0]
+        assert updated["dog_name"] == "Panchito y Tito"
+
+        # Deleting one dog preserves the shared medication for the remaining dog
+        r_del = client.delete(f"/api/dogs/{pancho_id}")
+        assert r_del.status_code == 200
+        remaining_meds = client.get("/api/medications").json()
+        assert len(remaining_meds) == 1
+        assert remaining_meds[0]["dog_name"] == "Tito"
+        assert remaining_meds[0]["is_shared"] is False
+        assert remaining_meds[0]["dose_lunch"] == 0.25
+        assert remaining_meds[0]["dose_dinner"] == 0.25
+        assert remaining_meds[0]["stock_quantity"] == 15.0
+
+        # Re-add Pancho and create shared med via MCP with dog_name="ambos"
+        client.post("/api/dogs", json={"name": "Pancho"})
+        mcp_headers = {"Accept": "application/json, text/event-stream"}
+        r_mcp = client.post(
+            "/mcp",
+            headers=mcp_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "add_medication",
+                    "arguments": {
+                        "dog_name": "ambos",
+                        "name": "Vitamina E",
+                        "unit": "drops",
+                        "dose_lunch": 3.0,
+                        "stock_quantity": 60.0,
+                    },
+                },
+            },
+        )
+        assert r_mcp.status_code == 200
+        body_txt = json.dumps(r_mcp.json())
+        assert "Vitamina E" in body_txt
+        assert "Tito y Pancho" in body_txt or "Pancho y Tito" in body_txt

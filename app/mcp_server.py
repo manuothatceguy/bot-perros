@@ -130,8 +130,9 @@ def create_mcp_server(
 
     @mcp.tool()
     def add_medication(
-        dog_name: str,
         name: str,
+        dog_name: str | None = None,
+        dog_doses: list[dict[str, Any]] | None = None,
         unit: Literal["pills", "ml", "drops"] = "pills",
         dose_lunch: float = 0.0,
         dose_dinner: float = 0.0,
@@ -144,10 +145,11 @@ def create_mcp_server(
         alert_days: int = 5,
         notes: str = "",
     ) -> dict[str, Any]:
-        """Add a medication for a dog (creates the dog if not present)."""
+        """Add a medication for one dog, 'ambos' (shared stock, same dose), or custom per-dog doses via dog_doses."""
         start = start_date or datetime.now(tz=tz).date().isoformat()
         med = db.create_medication(
             dog_name=dog_name,
+            dog_doses=dog_doses,
             name=name,
             unit=unit,
             dose_lunch=dose_lunch,
@@ -167,6 +169,8 @@ def create_mcp_server(
     @mcp.tool()
     def update_medication(
         med_id: int,
+        dog_name: str | None = None,
+        dog_doses: list[dict[str, Any]] | None = None,
         name: str | None = None,
         dose_lunch: float | None = None,
         dose_dinner: float | None = None,
@@ -179,9 +183,11 @@ def create_mcp_server(
         active: bool | None = None,
         notes: str | None = None,
     ) -> dict[str, Any] | None:
-        """Update an existing medication by ID."""
+        """Update an existing medication by ID (pass dog_doses to configure shared per-dog doses)."""
         med = db.update_medication(
             med_id,
+            dog_name=dog_name,
+            dog_doses=dog_doses,
             name=name,
             dose_lunch=dose_lunch,
             dose_dinner=dose_dinner,

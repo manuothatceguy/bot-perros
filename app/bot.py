@@ -671,10 +671,16 @@ class DogBot:
             return None, f"⚠️ Hay varios con ese nombre ({opts}). Indicá el perro, ej: `{exact_name[0]['dog_name']} {exact_name[0]['name']}`."
 
         q_tokens = norm_q.split()
+        def _med_search_text(m: dict[str, Any]) -> str:
+            base = f"{m['dog_name']} {m['name']}"
+            if m.get("is_shared"):
+                base += " ambos compartido todos"
+            return normalize_text(base)
+
         token_matches = [
             m
             for m in meds
-            if all(tok in normalize_text(f"{m['dog_name']} {m['name']}") for tok in q_tokens)
+            if all(tok in _med_search_text(m) for tok in q_tokens)
         ]
         if len(token_matches) == 1:
             return token_matches[0], None
@@ -918,15 +924,32 @@ class DogBot:
                 continue
             img_bytes, filename, label_note = built
             if med.get("due_dose") is not None and float(med["due_dose"]) > 0:
-                dose = float(med["due_dose"])
-                qty_str = format_qty(dose, med.get("unit"))
-                unit_str = format_unit(med["unit"], dose)
+                due_dog_doses = med.get("due_dog_doses") or []
                 timing_txt = TIMING_LABELS.get(str(med.get("timing") or ""), "").lower()
                 timing_suffix = f" ({timing_txt})" if timing_txt else ""
-                caption = (
-                    f"🐾 *{med['dog_name']} — {med['name']}*: *{qty_str} {unit_str}*{timing_suffix}\n"
-                    f"📷 {label_note}"
-                )
+                if len(due_dog_doses) > 1:
+                    unique_doses = {round(float(d["due_dose"]), 4) for d in due_dog_doses}
+                    if len(unique_doses) == 1:
+                        single = float(due_dog_doses[0]["due_dose"])
+                        dose_summary = f"{format_qty(single, med.get('unit'))} {format_unit(med['unit'], single)} c/u"
+                    else:
+                        dose_summary = ", ".join(
+                            f"{d['dog_name']} {format_qty(float(d['due_dose']), med.get('unit'))} {format_unit(med['unit'], float(d['due_dose']))}"
+                            for d in due_dog_doses
+                        )
+                    caption = (
+                        f"🐾 *{med['dog_name']} — {med['name']}*: *{dose_summary}*{timing_suffix}\n"
+                        f"📷 {label_note}"
+                    )
+                else:
+                    dose = float(med["due_dose"])
+                    qty_str = format_qty(dose, med.get("unit"))
+                    unit_str = format_unit(med["unit"], dose)
+                    dog_label = due_dog_doses[0]["dog_name"] if len(due_dog_doses) == 1 else med["dog_name"]
+                    caption = (
+                        f"🐾 *{dog_label} — {med['name']}*: *{qty_str} {unit_str}*{timing_suffix}\n"
+                        f"📷 {label_note}"
+                    )
             else:
                 caption = f"🐾 *{med['dog_name']} — {med['name']}*\n📷 {label_note}"
             try:
@@ -959,7 +982,12 @@ class DogBot:
             matched = [
                 m
                 for m in meds
-                if all(tok in normalize_text(f"{m['dog_name']} {m['name']}") for tok in tokens)
+                if all(
+                    tok in normalize_text(
+                        f"{m['dog_name']} {m['name']}" + (" ambos compartido todos" if m.get("is_shared") else "")
+                    )
+                    for tok in tokens
+                )
             ]
             if not matched:
                 await self.waha.send_text(

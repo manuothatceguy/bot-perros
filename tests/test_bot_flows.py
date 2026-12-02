@@ -515,3 +515,65 @@ async def test_gows_group_poll_vote_routes_dm_to_voter_never_group(
     assert "120363000000001" not in group_texts[0]["text"]
     assert "Omeprazol" not in group_texts[0]["text"]
     assert len([p for p in fake_waha.sent_polls if p["chat_id"] == group_id]) == 1
+
+
+@pytest.mark.asyncio
+async def test_shared_medication_confirm_deducts_once_and_commands_match(
+    db: Database, fake_waha: FakeWahaClient, bot: DogBot
+):
+    today = _today_iso(bot)
+    shared = db.create_medication(
+        dog_doses=[
+            {"dog_name": "Pancho", "dose_lunch": 0.5, "dose_dinner": 0.0},
+            {"dog_name": "Tito", "dose_lunch": 0.25, "dose_dinner": 0.0},
+        ],
+        name="Condroprotector",
+        unit="pills",
+        timing="with_food",
+        start_date=today,
+        stock_quantity=3.0,
+        alert_days=5,
+    )
+    assert shared["dog_name"] == "Pancho y Tito"
+    assert shared["is_shared"] is True
+    assert shared["dose_lunch"] == 0.75
+
+    # Claim lunch -> DM checklist lists Pancho 1/2 and Tito 1/4 separately
+    await bot.claim_meal(today, "lunch", "54911999111@c.us", "Flor")
+    dm_texts = [t["text"] for t in fake_waha.sent_texts if t["chat_id"] == "54911999111@c.us"]
+    assert any("🐾 *Pancho*\n  • *Condroprotector*: 1/2 pastilla" in txt for txt in dm_texts)
+    assert any("🐾 *Tito*\n  • *Condroprotector*: 1/4 pastilla" in txt for txt in dm_texts)
+
+    # Confirm lunch -> deducts 0.75 once (3.0 -> 2.25) and sends ONE low-stock alert
+    res = await bot.confirm_meal(today, "lunch", "54911999111@c.us", "Flor", from_dm=True)
+    assert res["already_confirmed"] is False
+    fresh = db.get_medication(shared["id"])
+    assert fresh["stock_quantity"] == 2.25
+    dose_moves = [m for m in db.list_stock_movements(med_id=shared["id"]) if m["reason"].startswith("dose:")]
+    assert len(dose_moves) == 1
+    assert dose_moves[0]["delta"] == -0.75
+
+    alert_msgs = [
+        t["text"]
+        for t in fake_waha.sent_texts
+        if t["chat_id"] == "120363000000001@g.us" and "Alerta de compra" in t["text"]
+    ]
+    assert len(alert_msgs) == 1
+    assert alert_msgs[0].count("Condroprotector") == 1
+    assert "Pancho y Tito — Condroprotector" in alert_msgs[0]
+
+    # /compre ambos condroprotector 10 matches unambiguously
+    await bot.handle_webhook(
+        {
+            "event": "message.any",
+            "payload": {
+                "id": "m_shared_buy",
+                "from": "120363000000001@g.us",
+                "participant": "549111234@c.us",
+                "notifyName": "Manu",
+                "body": "/compre ambos condroprotector 10",
+            },
+        }
+    )
+    assert db.get_medication(shared["id"])["stock_quantity"] == 12.25
+    assert "Pancho y Tito — Condroprotector" in fake_waha.sent_texts[-1]["text"]
