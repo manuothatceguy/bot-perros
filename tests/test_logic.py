@@ -39,6 +39,11 @@ def test_fractional_formatting():
     assert format_qty(1.5, "pills") == "1 1/2"
     assert format_qty(2.25, "pills") == "2 1/4"
     assert format_qty(9.75, "pills") == "9 3/4"
+    assert format_qty(-0.125, "pills") == "-1/8"
+    assert format_qty(-0.5, "pills") == "-1/2"
+    assert format_qty(-1.25, "pills") == "-1 1/4"
+    assert format_qty(-2.0, "pills") == "-2"
+    assert format_qty(-0.0, "pills") == "0"
     assert parse_qty_text("1/8") == 0.125
     assert parse_qty_text("1 1/2") == 1.5
     assert parse_qty_text("0,25") == 0.25

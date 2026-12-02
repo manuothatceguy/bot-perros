@@ -430,17 +430,20 @@
 
     function fmtQty(v, unit = null) {
       const n = Math.round(Number(v || 0) * 10000) / 10000;
-      if (Math.abs(n - Math.round(n)) < 1e-9) return String(Math.round(n));
+      if (Math.abs(n) < 1e-9) return "0";
+      const sign = n < 0 ? "-" : "";
+      const mag = Math.abs(n);
+      if (Math.abs(mag - Math.round(mag)) < 1e-9) return `${sign}${Math.round(mag)}`;
       if (unit === "pills") {
-        const whole = Math.floor(n + 1e-9);
-        const frac = n - whole;
+        const whole = Math.floor(mag + 1e-9);
+        const frac = mag - whole;
         for (const [target, label] of PILL_FRACTIONS) {
           if (Math.abs(frac - target) < 5e-4) {
-            return whole > 0 ? `${whole} ${label}` : label;
+            return whole > 0 ? `${sign}${whole} ${label}` : `${sign}${label}`;
           }
         }
       }
-      return String(n).replace(/\.?0+$/, "");
+      return `${sign}${String(mag).replace(/\.?0+$/, "")}`;
     }
 
     function parseQty(raw) {
